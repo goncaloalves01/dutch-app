@@ -429,150 +429,242 @@ function DirectoryCard({ item, accent }) {
 
 function AIConversation({ stage }) {
   const [messages, setMessages] = useState([]);
-  const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
   const [started, setStarted] = useState(false);
+  const [transcript, setTranscript] = useState("");
+  const recognitionRef = useRef(null);
   const bottomRef = useRef(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  const systemPrompt = `You are a Dutch language acquisition coach helping a Portuguese adult learn Dutch the way children learn their mother tongue — through comprehensible input, not grammar rules.
-
-The learner is currently at the "${stage.label}" stage (${stage.age}): ${stage.description}
-
-Your role:
-- Simulate the kind of interaction appropriate to this stage
-- Use Dutch that's slightly above what they'd expect, but always give context clues
-- For the baby/toddler stages: be simple, warm, use repetition, label things
-- For kids stage: use simple narratives, ask questions, encourage full sentence replies
-- For preteen/teen: use natural dialogue, include Dutch filler words (even, nou, eigenlijk, tuurlijk), allow slang
-- Always respond primarily in Dutch, with a brief English note only if they seem lost
-- When they produce Dutch, correct warmly by rephrasing naturally (not "wrong, the correct form is...")
-- Krashen principle: comprehensible input at i+1. Never explain grammar. Just model it.
-- The learner is Portuguese — occasionally note when Dutch sounds or structures echo Portuguese cognates.
-
-Start by opening a natural conversation appropriate to this stage.`;
-
-  const start = async () => {
-    setStarted(true);
-    setLoading(true);
-    try {
-      const res = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: "claude-sonnet-4-20250514",
-          max_tokens: 1000,
-          system: systemPrompt,
-          messages: [{ role: "user", content: "Start the conversation for this stage." }],
-        }),
-      });
-      const data = await res.json();
-      const reply = data.content?.find((b) => b.type === "text")?.text || "";
-      const msg = { role: "assistant", content: reply };
-      setMessages([msg]);
-      speak(reply.split("\n")[0].substring(0, 120));
-    } catch {
-      setMessages([{ role: "assistant", content: "Verbindingsfout. Probeer het opnieuw." }]);
-    }
-    setLoading(false);
+  // ── Offline conversation trees per stage ──
+  const CONVERSATIONS = {
+    baby: [
+      { trigger: [], response: "Hallo! Kijk eens hier! 👋 Kijk, kijk!", next: ["goed", "ja", "hallo", "hoi", "dag"] },
+      { trigger: ["hallo", "hoi", "dag", "hi"], response: "Hoi hoi! Goed zo! Wil je spelen? Ja? Nee?", next: ["ja", "spelen", "nee"] },
+      { trigger: ["ja", "goed", "spelen"], response: "Ja! Heel goed! Kijk — wat is dat? Dat is een bal! Bal!", next: ["bal", "wat", "mooi"] },
+      { trigger: ["nee"], response: "Nee? Oké, oké. Mama is hier. Sssst...", next: ["mama", "hier", "ja"] },
+      { trigger: ["bal", "wat", "mooi"], response: "Ja, een bal! Rood! De bal is rood. Gooi! Gooi de bal!", next: ["gooi", "rood", "bal"] },
+      { trigger: ["gooi", "rood", "goede"], response: "Goed zo! Heel goed! Nog een keer? Kom hier!", next: ["kom", "nog", "ja"] },
+      { trigger: ["kom", "nog", "meer"], response: "Kom hier! Ja! Goed zo, lieve schat! Slaap lekker straks!", next: ["slaap", "lekker", "ja"] },
+      { trigger: [], response: "Kijk! Wat is dat? Zeg het maar... 👀", next: [] },
+    ],
+    toddler: [
+      { trigger: [], response: "Hoi! Zullen we een liedje zingen? 🎵 Hoofd... schouders...", next: ["ja", "hoofd", "schouders", "zingen"] },
+      { trigger: ["ja", "zingen", "lied", "liedje"], response: "Hoofd, schouders, knie en teen, knie en teen! Jij ook! Doe mee!", next: ["knie", "teen", "mee", "hoofd"] },
+      { trigger: ["hoofd", "schouders", "knie", "teen", "mee"], response: "Heel goed! Bravo! 🎉 Ken jij ook 'Slaap kindje slaap'?", next: ["ja", "nee", "slaap", "kindje"] },
+      { trigger: ["slaap", "kindje", "ja"], response: "Slaap kindje slaap... buiten loopt een schaap... Zo mooi! Wat is jouw lievelingsliedje?", next: ["weet", "niet", "mooi", "schaap"] },
+      { trigger: ["nee", "weet", "niet"], response: "Niet erg! Dan leer ik jou een nieuw liedje. Boe zei de koe! Herhaal: Boe!", next: ["boe", "koe", "herhaal"] },
+      { trigger: ["boe", "koe", "herhaal", "moo"], response: "Boe! 🐄 Heel goed! En het schaap zegt... baaa! Wat zegt de hond?", next: ["waf", "hond", "baaa", "woof"] },
+      { trigger: ["waf", "hond", "woof", "blaf"], response: "Waf waf! 🐕 Precies! Jij bent heel slim! Nog een keer!", next: ["ja", "nog", "meer"] },
+      { trigger: [], response: "Wat leuk! Zeg eens... wat zie jij daar? 👀", next: [] },
+    ],
+    kids: [
+      { trigger: [], response: "Hoi! Hoe heet jij? Ik heet... de coach! 😄 En jij?", next: ["ik", "heet", "naam", "hoi"] },
+      { trigger: ["ik", "heet", "naam", "hoi", "hallo"], response: "Wat een leuke naam! Ga jij ook naar school? Welke klas zit jij in?", next: ["ja", "school", "klas", "groep"] },
+      { trigger: ["ja", "school", "klas", "groep"], response: "Cool! Wat is je lievelingsvak op school? Ik vond rekenen altijd moeilijk!", next: ["gym", "tekenen", "lezen", "rekenen", "weet"] },
+      { trigger: ["gym", "sport", "sporten"], response: "Oh, gym! Leuk! Welke sport doe jij? Voetbal? Zwemmen?", next: ["voetbal", "zwemmen", "fietsen", "ja"] },
+      { trigger: ["tekenen", "kunst"], response: "Tekenen is super! Wat teken jij het liefst? Dieren? Mensen?", next: ["dieren", "mensen", "auto", "ja"] },
+      { trigger: ["rekenen", "moeilijk", "weet", "niet"], response: "Dat snap ik! Mag ik even? Hoeveel is vijf plus drie? 🤔", next: ["acht", "8", "weet", "niet"] },
+      { trigger: ["acht", "8"], response: "Ja! Acht! Goed gedaan! Jij bent slim! Hoe dan — heb je een huisdier?", next: ["ja", "hond", "kat", "nee"] },
+      { trigger: ["ja", "hond", "kat", "vis", "konijn"], response: "Oh leuk! Hoe heet je huisdier? Wat doet hij de hele dag?", next: ["slaapt", "speelt", "eet", "weet"] },
+      { trigger: ["nee"], response: "Geen huisdier? Zou jij er een willen? Welk dier zou jij willen?", next: ["hond", "kat", "paard", "ja"] },
+      { trigger: [], response: "Interessant! Vertel verder... wat bedoel je precies? 🤔", next: [] },
+    ],
+    preteen: [
+      { trigger: [], response: "Hey! Alles goed? Ik moet je iets vertellen — heb je al gehoord van die nieuwe serie op Netflix?", next: ["ja", "nee", "welke", "wat"] },
+      { trigger: ["nee", "welke", "wat"], response: "Eigenlijk weet ik de naam niet meer... maar het gaat over een groep vrienden die een geheim ontdekken. Klinkt dat interessant?", next: ["ja", "nee", "misschien", "klinkt"] },
+      { trigger: ["ja", "klinkt", "interessant"], response: "Tuurlijk! Dat dacht ik ook. Hoe dan ook — wat doe jij dit weekend? Iets leuks gepland?", next: ["weet", "niet", "thuis", "vrienden", "ja"] },
+      { trigger: ["vrienden", "uit", "feest"], response: "Oh nice! Met wie ga je? Zijn het vrienden van school of van buiten school?", next: ["school", "buiten", "beide", "weet"] },
+      { trigger: ["thuis", "weet", "niet", "nee"], response: "Gewoon thuisblijven? Dat is sowieso ook prima hoor. Ik snap er niks van waarom mensen altijd weg moeten.", next: ["ja", "tuurlijk", "precies", "nee"] },
+      { trigger: ["ja", "precies", "tuurlijk", "klopt"], response: "Nou ja, eigenlijk... wacht even. Heb jij een telefoon? Want ik wil je een meme sturen die echt zo awkward is 😂", next: ["ja", "nee", "meme", "lol"] },
+      { trigger: ["ja", "meme", "lol", "haha"], response: "Haha! Dat meen je niet! Zo herkenbaar toch? Trouwens — spreek jij ook een beetje Nederlands al?", next: ["beetje", "ja", "probeer", "aan het leren"] },
+      { trigger: ["beetje", "ja", "probeer", "leren", "aan"], response: "Echt? Dat is zo cool! Eigenlijk klinkt jouw Nederlands al best goed hoor. Doe maar gewoon, dan doe je al gek genoeg!", next: ["dank", "thanks", "haha", "echt"] },
+      { trigger: [], response: "Hoezo? Leg uit — ik snap je niet helemaal 🤨", next: [] },
+    ],
+    teen: [
+      { trigger: [], response: "Zo. Jij leert Nederlands? Respect eerlijk gezegd. Waarom eigenlijk — ga je naar Nederland?", next: ["ja", "tilburg", "amsterdam", "studeren", "werk"] },
+      { trigger: ["ja", "tilburg", "amsterdam", "studeren", "studie"], response: "Tilburg of Amsterdam? Tilburg is sowieso onderschat als stad. Wat ga je studeren?", next: ["economie", "business", "rechten", "weet", "niet"] },
+      { trigger: ["economie", "business", "financiën"], response: "Ah econoom. Lekker bezig. Dan ga je waarschijnlijk ook stages lopen bij grote bedrijven? Of meer academisch?", next: ["stage", "academisch", "beide", "weet"] },
+      { trigger: ["stage", "werk", "bedrijf"], response: "Dat had ik niet verwacht eerlijk gezegd — ik dacht meer richting onderzoek. Maar stages zijn sowieso waardevoller dan colleges, dat meen ik echt.", next: ["ja", "klopt", "precies", "tuurlijk"] },
+      { trigger: ["ja", "klopt", "precies", "tuurlijk", "eens"], response: "Eigenlijk — hoe lang leer jij al Nederlands? Want je klinkt al redelijk vloeiend voor een beginner.", next: ["kort", "even", "pas", "net", "weet"] },
+      { trigger: ["kort", "even", "pas", "net", "beginner"], response: "Echt? Dat is indrukwekkend. Portugezen hebben het voordeel dat ze al Romaanse talen kennen — maar Nederlands is toch wel een andere wereld qua klanken.", next: ["ja", "g", "klanken", "moeilijk"] },
+      { trigger: ["ja", "g", "klanken", "moeilijk", "uitspraak"], response: "Die G hè. Iedereen heeft het erover. Ik ga ervandoor zo — maar nog één ding: weet jij al waar je in Tilburg gaat wonen?", next: ["nee", "weet", "niet", "zoeken", "ja"] },
+      { trigger: ["nee", "weet", "niet", "zoeken"], response: "Nou ja, woningen in Tilburg zijn sowieso schaars. Begin maar vroeg te zoeken. Doe maar gewoon — dan kom je er wel.", next: ["dank", "bedankt", "thanks", "oke"] },
+      { trigger: ["dank", "bedankt", "thanks", "oke", "ok"], response: "Graag gedaan! Ik ga ervandoor. Succes met het Nederlands — en met alles in Tilburg! 🇳🇱", next: [] },
+      { trigger: [], response: "Hmm, dat is interessant. Zeg dat eens anders — hoe bedoel je dat precies?", next: [] },
+    ],
   };
 
-  const send = async () => {
-    if (!input.trim() || loading) return;
-    const userMsg = { role: "user", content: input.trim() };
-    const newMessages = [...messages, userMsg];
-    setMessages(newMessages);
-    setInput("");
-    setLoading(true);
-    try {
-      const res = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: "claude-sonnet-4-20250514",
-          max_tokens: 1000,
-          system: systemPrompt,
-          messages: newMessages,
-        }),
-      });
-      const data = await res.json();
-      const reply = data.content?.find((b) => b.type === "text")?.text || "";
-      setMessages((m) => [...m, { role: "assistant", content: reply }]);
-      speak(reply.split("\n")[0].substring(0, 120));
-    } catch {
-      setMessages((m) => [...m, { role: "assistant", content: "Fout. Probeer opnieuw." }]);
+  const getResponse = (userText, stageId) => {
+    const tree = CONVERSATIONS[stageId] || CONVERSATIONS.kids;
+    const lower = userText.toLowerCase();
+    // Find best match
+    for (const node of tree) {
+      if (node.trigger.length === 0) continue;
+      if (node.trigger.some(t => lower.includes(t))) {
+        return node.response;
+      }
     }
-    setLoading(false);
+    // Fallback — last node with empty trigger
+    const fallback = tree.find(n => n.trigger.length === 0 && tree.indexOf(n) > 0);
+    return fallback ? fallback.response : "Interessant! Ga verder...";
+  };
+
+  const speakAndShow = (text) => {
+    setSpeaking(true);
+    speak(text);
+    // Estimate duration: ~120ms per char
+    const duration = Math.min(Math.max(text.length * 80, 1500), 8000);
+    setTimeout(() => setSpeaking(false), duration);
+  };
+
+  const startConversation = () => {
+    setStarted(true);
+    const tree = CONVERSATIONS[stage.id] || CONVERSATIONS.kids;
+    const opening = tree[0].response;
+    setMessages([{ role: "assistant", content: opening }]);
+    speakAndShow(opening);
+  };
+
+  const startListening = () => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      alert("O teu browser não suporta reconhecimento de voz. Usa o Chrome ou Brave.");
+      return;
+    }
+    const recognition = new SpeechRecognition();
+    recognition.lang = "nl-NL";
+    recognition.continuous = false;
+    recognition.interimResults = true;
+
+    recognition.onstart = () => setListening(true);
+    recognition.onend = () => setListening(false);
+
+    recognition.onresult = (e) => {
+      const t = Array.from(e.results).map(r => r[0].transcript).join("");
+      setTranscript(t);
+      if (e.results[e.results.length - 1].isFinal) {
+        const userText = t.trim();
+        setTranscript("");
+        if (!userText) return;
+        const userMsg = { role: "user", content: userText };
+        setMessages(prev => {
+          const newMsgs = [...prev, userMsg];
+          // Get AI response
+          setTimeout(() => {
+            const reply = getResponse(userText, stage.id);
+            setMessages(m => [...m, { role: "assistant", content: reply }]);
+            speakAndShow(reply);
+          }, 400);
+          return newMsgs;
+        });
+      }
+    };
+
+    recognition.onerror = (e) => {
+      setListening(false);
+      if (e.error !== "no-speech") console.error(e.error);
+    };
+
+    recognitionRef.current = recognition;
+    recognition.start();
+  };
+
+  const stopListening = () => {
+    recognitionRef.current?.stop();
+    setListening(false);
   };
 
   if (!started) {
     return (
       <div style={{ textAlign: "center", padding: "30px 0" }}>
-        <div style={{ fontSize: 40, marginBottom: 12 }}>{stage.emoji}</div>
-        <div style={{ fontFamily: "'Crimson Pro', Georgia, serif", fontSize: 18, color: "#333", marginBottom: 8 }}>
+        <div style={{ fontSize: 48, marginBottom: 12 }}>🎙️</div>
+        <div style={{ fontFamily: "'Crimson Pro', Georgia, serif", fontSize: 20, color: "#333", marginBottom: 8 }}>
           Gespreksoefening — {stage.label}
         </div>
-        <div style={{ fontSize: 14, color: "#666", marginBottom: 24, lineHeight: 1.6 }}>
-          The AI will simulate a natural conversation at the <strong>{stage.age}</strong> acquisition level. Respond in Dutch — don't worry about mistakes.
+        <div style={{ fontSize: 14, color: "#666", marginBottom: 8, lineHeight: 1.6 }}>
+          Spreek Nederlands — de app luistert en antwoordt.
+        </div>
+        <div style={{ fontSize: 12, color: "#aaa", marginBottom: 24 }}>
+          Werkt offline · geen kosten · microfoon vereist
         </div>
         <button
-          onClick={start}
-          style={{ padding: "12px 28px", background: stage.accent, color: "#fff", border: "none", borderRadius: 10, fontSize: 15, fontWeight: 700, cursor: "pointer", fontFamily: "'Crimson Pro', Georgia, serif" }}
+          onClick={startConversation}
+          style={{ padding: "14px 32px", background: stage.accent, color: "#fff", border: "none", borderRadius: 12, fontSize: 16, fontWeight: 700, cursor: "pointer", fontFamily: "'Crimson Pro', Georgia, serif" }}
         >
-          Begin gesprek →
+          Begin gesprek 🎙️
         </button>
       </div>
     );
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: 380 }}>
+    <div style={{ display: "flex", flexDirection: "column", height: 420 }}>
       <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 10, paddingBottom: 8 }}>
         {messages.map((m, i) => (
           <div key={i} style={{ display: "flex", flexDirection: "column", alignItems: m.role === "user" ? "flex-end" : "flex-start" }}>
             <div style={{ fontSize: 10, color: "#bbb", marginBottom: 3, paddingLeft: 4, paddingRight: 4 }}>
-              {m.role === "user" ? "Jij" : "Coach"}
+              {m.role === "user" ? "Jij 🎙️" : "Coach 🔊"}
             </div>
             <div style={{
-              maxWidth: "85%",
-              padding: "10px 14px",
+              maxWidth: "85%", padding: "10px 14px",
               borderRadius: m.role === "user" ? "16px 16px 4px 16px" : "16px 16px 16px 4px",
               background: m.role === "user" ? stage.accent : "#f4f4f4",
               color: m.role === "user" ? "#fff" : "#1a1a2e",
-              fontSize: 14, lineHeight: 1.6,
+              fontSize: 15, lineHeight: 1.6,
               fontFamily: "'Crimson Pro', Georgia, serif",
             }}>
               {m.content}
             </div>
             {m.role === "assistant" && (
-              <button onClick={() => speak(m.content.split("\n")[0].substring(0, 120))}
-                style={{ marginTop: 4, marginLeft: 4, background: "none", border: "none", color: "#bbb", cursor: "pointer", fontSize: 13 }}>
-                🔊 Herhaal
+              <button onClick={() => speakAndShow(m.content)}
+                style={{ marginTop: 4, marginLeft: 4, background: "none", border: "none", color: "#bbb", cursor: "pointer", fontSize: 12 }}>
+                🔊 herhaal
               </button>
             )}
           </div>
         ))}
-        {loading && (
-          <div style={{ alignSelf: "flex-start", padding: "10px 14px", background: "#f4f4f4", borderRadius: "16px 16px 16px 4px", color: "#bbb", fontSize: 14 }}>
-            …
+        {transcript && (
+          <div style={{ alignSelf: "flex-end", padding: "8px 14px", background: `${stage.accent}44`, borderRadius: "16px 16px 4px 16px", fontSize: 14, color: "#555", fontStyle: "italic" }}>
+            {transcript}...
           </div>
         )}
         <div ref={bottomRef} />
       </div>
-      <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-        <input
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && send()}
-          placeholder="Antwoord in het Nederlands…"
-          style={{ flex: 1, padding: "10px 14px", borderRadius: 20, border: "2px solid #e0e0e0", fontSize: 14, outline: "none", fontFamily: "'Crimson Pro', Georgia, serif" }}
-        />
-        <button onClick={send} style={{ padding: "10px 16px", background: stage.accent, color: "#fff", border: "none", borderRadius: 20, cursor: "pointer", fontSize: 16 }}>
-          →
+
+      {/* Mic button */}
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, marginTop: 16 }}>
+        {speaking && (
+          <div style={{ fontSize: 12, color: stage.accent, fontWeight: 600 }}>🔊 Coach spreekt...</div>
+        )}
+        {listening && (
+          <div style={{ fontSize: 12, color: "#e74c3c", fontWeight: 600 }}>🔴 Luistert... spreek nu</div>
+        )}
+        <button
+          onMouseDown={startListening}
+          onMouseUp={stopListening}
+          onTouchStart={startListening}
+          onTouchEnd={stopListening}
+          disabled={speaking}
+          style={{
+            width: 72, height: 72, borderRadius: "50%",
+            background: listening ? "#e74c3c" : speaking ? "#ccc" : stage.accent,
+            border: "none", color: "#fff", fontSize: 28,
+            cursor: speaking ? "not-allowed" : "pointer",
+            boxShadow: listening ? "0 0 0 8px rgba(231,76,60,0.3)" : `0 4px 20px ${stage.accent}66`,
+            transition: "all 0.2s",
+            display: "flex", alignItems: "center", justifyContent: "center",
+          }}
+        >
+          {listening ? "⏹" : "🎙️"}
         </button>
+        <div style={{ fontSize: 11, color: "#bbb" }}>
+          {speaking ? "Wacht..." : "Houd ingedrukt om te spreken"}
+        </div>
       </div>
     </div>
   );
